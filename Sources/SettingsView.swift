@@ -1,80 +1,87 @@
 import SwiftUI
 
-/// 首次运行时的设置窗口：选择默认终端并保存。
 struct SettingsView: View {
-    let detected: [TerminalApp]
+    let config: CrossTerminalConfig
+    let terminals: [TerminalApp]
+    let firstRun: Bool
+    let onSave: () -> Void
     @State private var selectedId: String
-    @State private var saved = false
+    @State private var saveError: String?
 
-    init(detected: [TerminalApp]) {
-        self.detected = detected
-        _selectedId = State(initialValue: detected.first?.id ?? "terminal")
+    init(config: CrossTerminalConfig, terminals: [TerminalApp], firstRun: Bool, onSave: @escaping () -> Void) {
+        self.config = config
+        self.terminals = terminals
+        self.firstRun = firstRun
+        self.onSave = onSave
+        let current = terminals.first { $0.id == config.terminalId }
+        _selectedId = State(initialValue: current?.id ?? terminals.first?.id ?? "")
     }
 
     var body: some View {
-        VStack(spacing: 22) {
-            header
-            if saved { doneSection } else { configSection }
-        }
-        .padding(28)
-        .frame(width: 460)
-    }
-
-    private var header: some View {
-        VStack(spacing: 6) {
-            Text("CrossTerminal")
-                .font(.system(size: 26, weight: .bold, design: .rounded))
-            Text("在终端中打开访达当前目录")
-                .font(.system(size: 13))
-                .foregroundStyle(.secondary)
-        }
-    }
-
-    private var configSection: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text("选择默认终端").font(.headline)
-            Picker("终端", selection: $selectedId) {
-                ForEach(detected) { t in
-                    Text(t.name).tag(t.id)
+        VStack(alignment: .leading, spacing: 18) {
+            HStack(spacing: 14) {
+                Image(nsImage: NSApp.applicationIconImage)
+                    .resizable().frame(width: 60, height: 60)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("CrossTerminal").font(.title.bold())
+                    Text("从访达打开目录，保留当前 SSH 会话。")
+                        .foregroundStyle(.secondary)
                 }
             }
-            .pickerStyle(.menu)
-            .labelsHidden()
-
-            Button(action: save) {
-                Text("保存并继续").frame(maxWidth: .infinity)
+            GroupBox {
+                VStack(alignment: .leading, spacing: 10) {
+                    Picker("默认终端", selection: $selectedId) {
+                        ForEach(terminals) { terminal in
+                            Text(terminal.name).tag(terminal.id)
+                        }
+                    }
+                    if !terminals.contains(where: { $0.id == config.terminalId }) {
+                        Label("原终端不可用，请选择已安装的终端。", systemImage: "exclamationmark.triangle")
+                            .foregroundStyle(.orange)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(10)
             }
-            .buttonStyle(.borderedProminent)
-            .controlSize(.large)
 
+            VStack(alignment: .leading, spacing: 12) {
+                Label("按住 ⌘ 将应用拖到访达工具栏", systemImage: "command")
+                Label("单击打开当前目录，也可直接拖入文件夹", systemImage: "folder")
+                Label("按住 ⌥ 点击工具栏图标，重新选择终端", systemImage: "option")
+            }
+            .foregroundStyle(.secondary)
+            .labelStyle(.titleAndIcon)
+
+            if let saveError {
+                Text(saveError).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true)
+            }
             Divider()
-
-            Text("保存后，将 CrossTerminal.app 拖到访达工具栏（按住 ⌘ 拖拽）即可一键使用。\n之后可在 ~/Library/Application Support/CrossTerminal/config.json 中修改。")
-                .font(.system(size: 11))
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
+            HStack {
+                if !firstRun {
+                    Button("显示配置文件") {
+                        NSWorkspace.shared.activateFileViewerSelecting([CrossTerminalConfig.defaultURL])
+                    }
+                    .buttonStyle(.link)
+                }
+                Spacer()
+                Button("取消") { NSApp.terminate(nil) }.keyboardShortcut(.cancelAction)
+                Button("保存", action: save)
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(selectedId.isEmpty)
+            }
         }
-    }
-
-    private var doneSection: some View {
-        // 优先用当前下拉里选中的名字（含自定义终端），避免兜底成「系统终端」
-        let name = detected.first(where: { $0.id == selectedId })?.name
-            ?? TerminalManager.terminalName(for: selectedId)
-        return VStack(spacing: 14) {
-            Image(systemName: "checkmark.circle.fill")
-                .font(.system(size: 48))
-                .foregroundStyle(.green)
-            Text("已保存").font(.headline)
-            Text("把 CrossTerminal.app 拖进访达工具栏（按住 ⌘），以后点一下就能在「\(name)」中打开当前目录。")
-                .fixedSize(horizontal: false, vertical: true)
-                .multilineTextAlignment(.center)
-            Button("完成") { NSApplication.shared.terminate(nil) }
-                .buttonStyle(.borderedProminent)
-        }
+        .padding(24)
+        .frame(width: 450)
     }
 
     private func save() {
-        CrossTerminalConfig.save(CrossTerminalConfig(terminalId: selectedId))
-        saved = true
+        do {
+            var updated = config
+            updated.terminalId = selectedId
+            try updated.save()
+            onSave()
+        } catch {
+            saveError = "保存失败，请检查配置目录的写入权限。\n\(error.localizedDescription)"
+        }
     }
 }

@@ -8,6 +8,7 @@ let package = Package(
     ],
     targets: [
         // 所有 Swift 源文件放在 Sources/ 下，由 SwiftPM 直接编译为可执行文件
-        .executableTarget(name: "CrossTerminal", path: "Sources")
+        .executableTarget(name: "CrossTerminal", path: "Sources"),
+        .testTarget(name: "CrossTerminalTests", dependencies: ["CrossTerminal"])
     ]
 )

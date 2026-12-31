@@ -1,190 +1,123 @@
-import Foundation
+import AppKit
 
-/// 一个可被 CrossTerminal 打开的终端。
 struct TerminalApp: Identifiable {
     let id: String
     let name: String
-    let appNames: [String]      // 可能的 .app 包名（用于检测是否已安装）
-    let bundleIds: [String]
+    let bundleID: String?
+    let appNames: [String]
     let strategy: Strategy
 
-    /// 打开策略：AppleScript 模板（{PATH} 占位，内部用 quoted form 处理空格），
-    /// 或 shell 命令行模板（{PATH} 占位）。
     enum Strategy {
-        case appleScript(String)
-        case shell([String])
+        case directory
+        case warp
+        case arguments([String])
     }
 
-    /// 是否在系统中已安装（扫描常见应用目录）。
-    func isInstalled() -> Bool {
-        let dirs = [
-            "/Applications",
-            "/System/Applications",
-            "/System/Applications/Utilities",
-            "/Applications/Utilities",
-        ]
-        for dir in dirs {
-            for name in appNames where FileManager.default.fileExists(atPath: "\(dir)/\(name).app") {
-                return true
+    enum Request: Equatable {
+        case open(URL)
+        case launch([String])
+    }
+
+    /// 目录永远作为数据传递。尤其不能向前台 tab 发送 cd，那里可能是 SSH 或编辑器。
+    func request(for directory: URL) throws -> Request {
+        let path = directory.path
+        var isDirectory: ObjCBool = false
+        guard directory.isFileURL, directory.host?.isEmpty != false || directory.host == "localhost",
+              FileManager.default.fileExists(atPath: path, isDirectory: &isDirectory),
+              isDirectory.boolValue else {
+            throw OpenError("无法打开这个文件夹，请确认目录存在且可以访问。\n\(path)")
+        }
+        switch strategy {
+        case .directory:
+            return .open(directory)
+        case .warp:
+            var components = URLComponents()
+            components.scheme = "warp"
+            components.host = "action"
+            components.path = "/new_window"
+            components.queryItems = [URLQueryItem(name: "path", value: path)]
+            // 有些查询字符串解析器会把未转义的加号当作空格。
+            components.percentEncodedQuery = components.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B")
+            guard let url = components.url else { throw OpenError("无法生成 Warp 目录链接。") }
+            return .open(url)
+        case .arguments(let template):
+            guard template.contains(where: { $0.contains("{PATH}") }) else {
+                throw OpenError("请在「\(name)」的自定义启动参数中加入 {PATH}。")
+            }
+            return .launch(template.map { $0.replacingOccurrences(of: "{PATH}", with: path) })
+        }
+    }
+
+    var applicationURL: URL? {
+        if let bundleID, let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) {
+            return url
+        }
+        let roots = [URL.homeDirectory.appending(path: "Applications").path,
+                     "/Applications", "/Applications/Utilities", "/System/Applications/Utilities"]
+        for name in appNames {
+            let app = name.hasSuffix(".app") ? name : name + ".app"
+            let paths = app.hasPrefix("/") ? [app] : roots.map { $0 + "/" + app }
+            for path in paths where FileManager.default.fileExists(atPath: path) {
+                return URL(fileURLWithPath: path, isDirectory: true)
             }
         }
-        return false
+        return nil
     }
 
-    /// 在指定目录中打开该终端。
-    func open(path: String) {
-        switch strategy {
-        case .appleScript(let tmpl):
-            // 转义双引号，避免路径中的引号破坏 AppleScript 字符串
-            let safe = path.replacingOccurrences(of: "\"", with: "\\\"")
-            TerminalManager.runOsascript(tmpl.replacingOccurrences(of: "{PATH}", with: safe))
-        case .shell(let args):
-            TerminalManager.runShell(args.map { $0.replacingOccurrences(of: "{PATH}", with: path) })
+    @MainActor
+    func open(directory: URL) async throws {
+        guard let app = applicationURL else {
+            throw OpenError("找不到「\(name)」，请重新选择已安装的终端。")
+        }
+        // 自定义终端误填本应用时，防止新实例不断启动自身。
+        guard Bundle(url: app)?.bundleIdentifier != "com.crossterminal.app" else {
+            throw OpenError("请将自定义终端的 appName 改为实际的终端应用。")
+        }
+        let configuration = NSWorkspace.OpenConfiguration()
+        configuration.promptsUserIfNeeded = false
+        switch try request(for: directory) {
+        case .open(let url):
+            _ = try await NSWorkspace.shared.open([url], withApplicationAt: app, configuration: configuration)
+        case .launch(let arguments):
+            // 已启动的 App 不会重新接收 argv，需显式请求新实例。
+            configuration.createsNewApplicationInstance = true
+            configuration.arguments = arguments
+            _ = try await NSWorkspace.shared.openApplication(at: app, configuration: configuration)
         }
     }
 }
 
 enum TerminalManager {
-    /// 系统自带终端（兜底默认值）。
-    static let terminal_def = TerminalApp(
-        id: "terminal",
-        name: "系统终端 (Terminal)",
-        appNames: ["Terminal"],
-        bundleIds: ["com.apple.Terminal"],
-        strategy: .appleScript(#"""
-tell application "Terminal"
-  activate
-  if (exists front window) then
-    do script "cd " & quoted form of "{PATH}" in selected tab of front window
-  else
-    do script "cd " & quoted form of "{PATH}"
-  end if
-end tell
-"""#)
-    )
+    static let builtIns: [TerminalApp] = [
+        .init(id: "terminal", name: "系统终端 (Terminal)", bundleID: "com.apple.Terminal",
+              appNames: ["Terminal"], strategy: .directory),
+        .init(id: "iterm", name: "iTerm2", bundleID: "com.googlecode.iterm2",
+              appNames: ["iTerm", "iTerm2"], strategy: .directory),
+        .init(id: "warp", name: "Warp", bundleID: "dev.warp.Warp",
+              appNames: ["Warp"], strategy: .warp),
+        .init(id: "kitty", name: "Kitty", bundleID: "net.kovidgoyal.kitty",
+              appNames: ["kitty"], strategy: .arguments(["--directory", "{PATH}"])),
+        .init(id: "alacritty", name: "Alacritty", bundleID: "org.alacritty",
+              appNames: ["Alacritty"], strategy: .arguments(["--working-directory", "{PATH}"])),
+        .init(id: "ghostty", name: "Ghostty", bundleID: "com.mitchellh.ghostty",
+              appNames: ["Ghostty"], strategy: .arguments(["--working-directory={PATH}"])),
+        .init(id: "hyper", name: "Hyper", bundleID: "co.zeit.hyper",
+              appNames: ["Hyper"], strategy: .arguments(["{PATH}"])),
+        .init(id: "tabby", name: "Tabby", bundleID: "org.tabby",
+              appNames: ["Tabby"], strategy: .arguments(["open", "{PATH}"])),
+        .init(id: "wezterm", name: "WezTerm", bundleID: "com.github.wez.wezterm",
+              appNames: ["WezTerm"], strategy: .arguments(["start", "--cwd", "{PATH}"]))
+    ]
 
-    /// 所有内置支持的终端。顺序即设置窗口下拉框顺序，系统终端排第一（默认）。
-    static var allBuiltIn: [TerminalApp] {
-        [
-            terminal_def,
-            TerminalApp(
-                id: "iterm",
-                name: "iTerm2",
-                appNames: ["iTerm", "iTerm2"],
-                bundleIds: ["com.googlecode.iterm2"],
-                strategy: .appleScript(#"""
-tell application "iTerm"
-  activate
-  if (exists current window) then
-    tell current window to create tab with default profile command "cd " & quoted form of "{PATH}"
-  else
-    create window with default profile command "cd " & quoted form of "{PATH}"
-  end if
-end tell
-"""#)
-            ),
-            TerminalApp(
-                id: "warp",
-                name: "Warp",
-                appNames: ["Warp"],
-                bundleIds: ["dev.warp.Warp"],
-                strategy: .shell(["/usr/bin/open", "-a", "Warp"])
-            ),
-            TerminalApp(
-                id: "kitty",
-                name: "Kitty",
-                appNames: ["Kitty"],
-                bundleIds: ["net.kovidgoyal.kitty"],
-                strategy: .shell(["/usr/bin/open", "-a", "Kitty", "--args", "--directory", "{PATH}"])
-            ),
-            TerminalApp(
-                id: "alacritty",
-                name: "Alacritty",
-                appNames: ["Alacritty"],
-                bundleIds: ["org.alacritty"],
-                strategy: .shell(["/usr/bin/open", "-a", "Alacritty", "--args", "--working-directory", "{PATH}"])
-            ),
-            TerminalApp(
-                id: "ghostty",
-                name: "Ghostty",
-                appNames: ["Ghostty"],
-                bundleIds: ["com.mitchellh.ghostty"],
-                strategy: .shell(["/usr/bin/open", "-a", "Ghostty", "--args", "--working-directory", "{PATH}"])
-            ),
-            TerminalApp(
-                id: "hyper",
-                name: "Hyper",
-                appNames: ["Hyper"],
-                bundleIds: ["co.zeit.hyper"],
-                strategy: .shell(["/usr/bin/open", "-a", "Hyper", "--args", "{PATH}"])
-            ),
-            TerminalApp(
-                id: "tabby",
-                name: "Tabby",
-                appNames: ["Tabby"],
-                bundleIds: ["org.tabby"],
-                strategy: .shell(["/usr/bin/open", "-a", "Tabby", "--args", "{PATH}"])
-            ),
-            TerminalApp(
-                id: "wezterm",
-                name: "WezTerm",
-                appNames: ["WezTerm"],
-                bundleIds: ["com.github.wez.wezterm"],
-                strategy: .shell(["/usr/bin/open", "-a", "WezTerm", "--args", "start", "--cwd", "{PATH}"])
-            ),
-        ]
-    }
-
-    static let fallback = terminal_def
-
-    /// 根据 id 解析终端（先查内置，再查配置中的自定义终端）。
-    static func terminal(for id: String) -> TerminalApp? {
-        allBuiltIn.first(where: { $0.id == id })
-            ?? loadCustom().first(where: { $0.id == id })
-    }
-
-    /// 已安装的终端列表（用于设置窗口下拉框）；若都未安装则回退到系统终端。
-    static var detected: [TerminalApp] {
-        let builtin = allBuiltIn.filter { $0.isInstalled() }
-        return builtin.isEmpty ? [terminal_def] : builtin
-    }
-
-    static func terminalName(for id: String) -> String {
-        terminal(for: id)?.name ?? "终端"
-    }
-
-    // MARK: - 自定义终端（来自 config.json）
-    static func loadCustom() -> [TerminalApp] {
-        guard let cfg = CrossTerminalConfig.load(),
-              let customs = cfg.customTerminals else { return [] }
-        return customs.map { c in
-            TerminalApp(
-                id: c.id,
-                name: c.name,
-                appNames: [c.appName],
-                bundleIds: [],
-                strategy: .shell(["/usr/bin/open", "-a", c.appName, "--args", c.openCommand])
-            )
+    static func terminals(for config: CrossTerminalConfig) -> [TerminalApp] {
+        var result = builtIns
+        for custom in config.customTerminals ?? [] {
+            guard !custom.id.isEmpty, !result.contains(where: { $0.id == custom.id }) else { continue }
+            let arguments = custom.openArguments ?? (custom.openCommand ?? "")
+                .split(whereSeparator: { $0.isWhitespace }).map(String.init)
+            result.append(.init(id: custom.id, name: custom.name, bundleID: nil,
+                                appNames: [custom.appName], strategy: .arguments(arguments)))
         }
-    }
-
-    // MARK: - 执行辅助
-    static func runOsascript(_ script: String) {
-        let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
-        proc.arguments = ["-e", script]
-        // 关键：run() 失败（如二进制缺失/权限问题）时必须先确认进程已启动，
-        // 否则在「未启动」的进程上调用 waitUntilExit() 可能抛异常或卡死。
-        guard (try? proc.run()) != nil else { return }
-        proc.waitUntilExit()
-    }
-
-    static func runShell(_ command: [String]) {
-        guard let exe = command.first, !exe.isEmpty else { return }
-        let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: exe)
-        proc.arguments = Array(command.dropFirst())
-        guard (try? proc.run()) != nil else { return }
-        proc.waitUntilExit()
+        return result
     }
 }

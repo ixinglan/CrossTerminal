@@ -19,6 +19,19 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - name: Check version and prepare release notes
+        run: |
+          version="$(plutil -extract CFBundleShortVersionString raw -o - Resources/Info.plist)"
+          test "$GITHUB_REF_NAME" = "v$version"
+          awk -v tag="$GITHUB_REF_NAME" '
+            /^## / { if (found) exit; found = ($2 == tag); next }
+            found { print }
+          ' CHANGELOG.md > "$RUNNER_TEMP/release-notes.md"
+          grep -q '[^[:space:]]' "$RUNNER_TEMP/release-notes.md"
+
+      - name: Run regression tests
+        run: swift test
+
       - name: Install Apple signing certificate
         # 仅在配置了 BUILD_CERTIFICATE_BASE64 时，把 Developer ID Application 证书(p12)安装到临时 keychain；
         # 未配置则跳过（make-dmg.sh 会回退 ad-hoc 签名）。
@@ -52,8 +65,8 @@ jobs:
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          # 自动从本次 tag 的提交生成 Release 说明
-          generate_release_notes: true
+          body_path: ${{ runner.temp }}/release-notes.md
+          fail_on_unmatched_files: true
           # 上传 make-dmg.sh 产出的 dmg（已含公证票据）
           files: build/CrossTerminal-*.dmg
         env:

@@ -1,27 +1,25 @@
 #!/usr/bin/env bash
-# CrossTerminal 构建脚本：编译 -> 打包 .app -> ad-hoc 签名
-# 用法：./build.sh
+# 默认 ad-hoc 本机签名。SIGN_ID 可显式指定 Developer ID。
 set -euo pipefail
 cd "$(dirname "$0")"
 
-APP_NAME=CrossTerminal
-BUILD_DIR=build
-APP="$BUILD_DIR/$APP_NAME.app"
-BIN=".build/release/$APP_NAME"
-
-echo "==> [1/4] 编译 (swift build -c release)"
 swift build -c release
-
-echo "==> [2/4] 组装 .app 包"
-rm -rf "$APP"
+BIN="$(swift build -c release --show-bin-path)/CrossTerminal"
+mkdir -p build .build
+STAGE="$(mktemp -d .build/app.XXXXXXXX)"
+APP="$STAGE/CrossTerminal.app"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
-cp "$BIN" "$APP/Contents/MacOS/$APP_NAME"
+cp "$BIN" "$APP/Contents/MacOS/CrossTerminal"
 cp Resources/Info.plist "$APP/Contents/Info.plist"
 cp Resources/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
+codesign --force --options runtime --entitlements Resources/CrossTerminal.entitlements \
+  --sign "${SIGN_ID:--}" "$APP"
+codesign --verify --strict --verbose=2 "$APP"
 
-echo "==> [3/4] ad-hoc 签名（本机运行用，无需开发者证书）"
-codesign --force --deep --sign - "$APP"
-
-echo "==> [4/4] 完成"
-echo "产物: $APP"
-echo "首次使用：双击打开完成终端选择；然后按住 ⌘ 将其拖入访达工具栏。"
+# 新包构建、签名成功后再替换旧包。保留上一份产物以便回退。
+if [[ -e build/CrossTerminal.app ]]; then
+    mv build/CrossTerminal.app "$STAGE/previous.app"
+fi
+mv "$APP" build/CrossTerminal.app
+echo "产物: build/CrossTerminal.app"
+echo "按住 ⌘ 拖入访达工具栏，按住 ⌥ 点击可打开设置。"
